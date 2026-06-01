@@ -1,0 +1,24 @@
+services:
+  - type: web
+    name: capoeira-fee-manager
+    runtime: node
+    plan: free
+    buildCommand: npm install && npm run build
+    startCommand: npm start
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: 10000
+      - key: SESSION_SECRET
+        generateValue: true
+      - key: ADMIN_PASSWORD
+        value: admin1234
+      - key: MEMBER_PASSWORD
+        value: capoeira2024
+      - key: DATABASE_PATH
+        value: /opt/render/project/data/db.sqlite
+    disk:
+      name: capoeira-data
+      mountPath: /opt/render/project/data
+      sizeGB: 1
