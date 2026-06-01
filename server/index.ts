@@ -5,7 +5,7 @@ import cors from "cors";
 import path from "path";
 import { fileURLToPath } from "url";
 import { SignJWT, jwtVerify } from "jose";
-import { initDb, getDb, saveDb } from "./db.js";
+import { initDb, getPool } from "./db.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -61,31 +61,6 @@ function requireAuth(role?: "admin" | "member") {
   };
 }
 
-// ─── Helper: sql.js query wrappers ──────────────────────────────────────────
-
-function queryAll(sql: string, params: any[] = []): any[] {
-  const db = getDb();
-  const stmt = db.prepare(sql);
-  stmt.bind(params);
-  const results: any[] = [];
-  while (stmt.step()) {
-    results.push(stmt.getAsObject());
-  }
-  stmt.free();
-  return results;
-}
-
-function queryOne(sql: string, params: any[] = []): any | undefined {
-  const results = queryAll(sql, params);
-  return results[0];
-}
-
-function runSql(sql: string, params: any[] = []): void {
-  const db = getDb();
-  db.run(sql, params);
-  saveDb();
-}
-
 // ─── Auth routes ─────────────────────────────────────────────────────────────
 
 // POST /api/auth/login/admin
@@ -117,7 +92,9 @@ app.post("/api/auth/login/member", async (req, res) => {
     res.status(401).json({ error: "パスワードが正しくありません" });
     return;
   }
-  const member = queryOne("SELECT * FROM members WHERE name = ?", [name]);
+  const pool = getPool();
+  const result = await pool.query("SELECT * FROM members WHERE name = $1", [name]);
+  const member = result.rows[0];
   if (!member) {
     res.status(404).json({ error: "メンバーが見つかりません。管理者に登録を依頼してください。" });
     return;
@@ -153,77 +130,84 @@ app.get("/api/auth/me", async (req, res) => {
 // ─── Admin routes ─────────────────────────────────────────────────────────────
 
 // GET /api/admin/members
-app.get("/api/admin/members", requireAuth("admin"), (req, res) => {
-  const members = queryAll("SELECT * FROM members ORDER BY name ASC");
-  res.json(members);
+app.get("/api/admin/members", requireAuth("admin"), async (req, res) => {
+  const pool = getPool();
+  const result = await pool.query("SELECT * FROM members ORDER BY name ASC");
+  res.json(result.rows);
 });
 
 // POST /api/admin/members
-app.post("/api/admin/members", requireAuth("admin"), (req, res) => {
+app.post("/api/admin/members", requireAuth("admin"), async (req, res) => {
   const { name } = req.body ?? {};
   if (!name || typeof name !== "string" || !name.trim()) {
     res.status(400).json({ error: "名前を入力してください" });
     return;
   }
-  const existing = queryOne("SELECT id FROM members WHERE name = ?", [name.trim()]);
-  if (existing) {
+  const pool = getPool();
+  const existing = await pool.query("SELECT id FROM members WHERE name = $1", [name.trim()]);
+  if (existing.rows.length > 0) {
     res.status(409).json({ error: "同じ名前のメンバーが既に存在します" });
     return;
   }
-  runSql("INSERT INTO members (name) VALUES (?)", [name.trim()]);
-  const inserted = queryOne("SELECT * FROM members WHERE name = ?", [name.trim()]);
-  res.json({ id: inserted.id, name: inserted.name });
+  const inserted = await pool.query(
+    "INSERT INTO members (name) VALUES ($1) RETURNING *",
+    [name.trim()]
+  );
+  res.json({ id: inserted.rows[0].id, name: inserted.rows[0].name });
 });
 
 // DELETE /api/admin/members/:id
-app.delete("/api/admin/members/:id", requireAuth("admin"), (req, res) => {
+app.delete("/api/admin/members/:id", requireAuth("admin"), async (req, res) => {
   const id = parseInt(req.params.id, 10);
-  const member = queryOne("SELECT id FROM members WHERE id = ?", [id]);
-  if (!member) {
+  const pool = getPool();
+  const member = await pool.query("SELECT id FROM members WHERE id = $1", [id]);
+  if (member.rows.length === 0) {
     res.status(404).json({ error: "メンバーが見つかりません" });
     return;
   }
-  runSql("DELETE FROM payments WHERE member_id = ?", [id]);
-  runSql("DELETE FROM members WHERE id = ?", [id]);
+  await pool.query("DELETE FROM payments WHERE member_id = $1", [id]);
+  await pool.query("DELETE FROM members WHERE id = $1", [id]);
   res.json({ success: true });
 });
 
 // GET /api/admin/payments?yearMonth=YYYY-MM
-app.get("/api/admin/payments", requireAuth("admin"), (req, res) => {
+app.get("/api/admin/payments", requireAuth("admin"), async (req, res) => {
   const { yearMonth } = req.query;
   if (!yearMonth || typeof yearMonth !== "string") {
     res.status(400).json({ error: "yearMonth パラメータが必要です" });
     return;
   }
-  const payments = queryAll("SELECT * FROM payments WHERE year_month = ?", [yearMonth]);
-  res.json(payments);
+  const pool = getPool();
+  const result = await pool.query("SELECT * FROM payments WHERE year_month = $1", [yearMonth]);
+  res.json(result.rows);
 });
 
 // POST /api/admin/payments/toggle
-app.post("/api/admin/payments/toggle", requireAuth("admin"), (req, res) => {
+app.post("/api/admin/payments/toggle", requireAuth("admin"), async (req, res) => {
   const { memberId, yearMonth, paid } = req.body ?? {};
   if (!memberId || !yearMonth || paid === undefined) {
     res.status(400).json({ error: "memberId, yearMonth, paid が必要です" });
     return;
   }
-  const member = queryOne("SELECT id FROM members WHERE id = ?", [memberId]);
-  if (!member) {
+  const pool = getPool();
+  const member = await pool.query("SELECT id FROM members WHERE id = $1", [memberId]);
+  if (member.rows.length === 0) {
     res.status(404).json({ error: "メンバーが見つかりません" });
     return;
   }
   const paidInt = paid ? 1 : 0;
-  const existing = queryOne(
-    "SELECT id FROM payments WHERE member_id = ? AND year_month = ?",
+  const existing = await pool.query(
+    "SELECT id FROM payments WHERE member_id = $1 AND year_month = $2",
     [memberId, yearMonth]
   );
-  if (existing) {
-    runSql(
-      "UPDATE payments SET paid = ?, updated_at = CURRENT_TIMESTAMP WHERE member_id = ? AND year_month = ?",
+  if (existing.rows.length > 0) {
+    await pool.query(
+      "UPDATE payments SET paid = $1, updated_at = CURRENT_TIMESTAMP WHERE member_id = $2 AND year_month = $3",
       [paidInt, memberId, yearMonth]
     );
   } else {
-    runSql(
-      "INSERT INTO payments (member_id, year_month, paid) VALUES (?, ?, ?)",
+    await pool.query(
+      "INSERT INTO payments (member_id, year_month, paid) VALUES ($1, $2, $3)",
       [memberId, yearMonth, paidInt]
     );
   }
@@ -233,18 +217,20 @@ app.post("/api/admin/payments/toggle", requireAuth("admin"), (req, res) => {
 // ─── Member routes ─────────────────────────────────────────────────────────────
 
 // GET /api/member/payments
-app.get("/api/member/payments", requireAuth("member"), (req, res) => {
+app.get("/api/member/payments", requireAuth("member"), async (req, res) => {
   const session = (req as any).session as SessionPayload;
-  const member = queryOne("SELECT * FROM members WHERE id = ?", [session.memberId!]);
+  const pool = getPool();
+  const memberResult = await pool.query("SELECT * FROM members WHERE id = $1", [session.memberId!]);
+  const member = memberResult.rows[0];
   if (!member) {
     res.status(404).json({ error: "メンバーが見つかりません" });
     return;
   }
-  const payments = queryAll(
-    "SELECT * FROM payments WHERE member_id = ? ORDER BY year_month DESC LIMIT 12",
+  const payments = await pool.query(
+    "SELECT * FROM payments WHERE member_id = $1 ORDER BY year_month DESC LIMIT 12",
     [session.memberId!]
   );
-  res.json({ member, payments });
+  res.json({ member, payments: payments.rows });
 });
 
 // ─── Serve frontend ───────────────────────────────────────────────────────────
