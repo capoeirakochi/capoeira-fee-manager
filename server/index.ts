@@ -5,8 +5,7 @@ import cors from "cors";
 import path from "path";
 import { fileURLToPath } from "url";
 import { SignJWT, jwtVerify } from "jose";
-import bcrypt from "bcryptjs";
-import { initDb, getDb } from "./db.js";
+import { initDb, getDb, saveDb } from "./db.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -62,6 +61,31 @@ function requireAuth(role?: "admin" | "member") {
   };
 }
 
+// ─── Helper: sql.js query wrappers ──────────────────────────────────────────
+
+function queryAll(sql: string, params: any[] = []): any[] {
+  const db = getDb();
+  const stmt = db.prepare(sql);
+  stmt.bind(params);
+  const results: any[] = [];
+  while (stmt.step()) {
+    results.push(stmt.getAsObject());
+  }
+  stmt.free();
+  return results;
+}
+
+function queryOne(sql: string, params: any[] = []): any | undefined {
+  const results = queryAll(sql, params);
+  return results[0];
+}
+
+function runSql(sql: string, params: any[] = []): void {
+  const db = getDb();
+  db.run(sql, params);
+  saveDb();
+}
+
 // ─── Auth routes ─────────────────────────────────────────────────────────────
 
 // POST /api/auth/login/admin
@@ -93,8 +117,7 @@ app.post("/api/auth/login/member", async (req, res) => {
     res.status(401).json({ error: "パスワードが正しくありません" });
     return;
   }
-  const db = getDb();
-  const member = db.prepare("SELECT * FROM members WHERE name = ?").get(name) as any;
+  const member = queryOne("SELECT * FROM members WHERE name = ?", [name]);
   if (!member) {
     res.status(404).json({ error: "メンバーが見つかりません。管理者に登録を依頼してください。" });
     return;
@@ -131,8 +154,7 @@ app.get("/api/auth/me", async (req, res) => {
 
 // GET /api/admin/members
 app.get("/api/admin/members", requireAuth("admin"), (req, res) => {
-  const db = getDb();
-  const members = db.prepare("SELECT * FROM members ORDER BY name ASC").all();
+  const members = queryAll("SELECT * FROM members ORDER BY name ASC");
   res.json(members);
 });
 
@@ -143,27 +165,26 @@ app.post("/api/admin/members", requireAuth("admin"), (req, res) => {
     res.status(400).json({ error: "名前を入力してください" });
     return;
   }
-  const db = getDb();
-  const existing = db.prepare("SELECT id FROM members WHERE name = ?").get(name.trim());
+  const existing = queryOne("SELECT id FROM members WHERE name = ?", [name.trim()]);
   if (existing) {
     res.status(409).json({ error: "同じ名前のメンバーが既に存在します" });
     return;
   }
-  const result = db.prepare("INSERT INTO members (name) VALUES (?)").run(name.trim());
-  res.json({ id: result.lastInsertRowid, name: name.trim() });
+  runSql("INSERT INTO members (name) VALUES (?)", [name.trim()]);
+  const inserted = queryOne("SELECT * FROM members WHERE name = ?", [name.trim()]);
+  res.json({ id: inserted.id, name: inserted.name });
 });
 
 // DELETE /api/admin/members/:id
 app.delete("/api/admin/members/:id", requireAuth("admin"), (req, res) => {
   const id = parseInt(req.params.id, 10);
-  const db = getDb();
-  const member = db.prepare("SELECT id FROM members WHERE id = ?").get(id);
+  const member = queryOne("SELECT id FROM members WHERE id = ?", [id]);
   if (!member) {
     res.status(404).json({ error: "メンバーが見つかりません" });
     return;
   }
-  db.prepare("DELETE FROM payments WHERE member_id = ?").run(id);
-  db.prepare("DELETE FROM members WHERE id = ?").run(id);
+  runSql("DELETE FROM payments WHERE member_id = ?", [id]);
+  runSql("DELETE FROM members WHERE id = ?", [id]);
   res.json({ success: true });
 });
 
@@ -174,10 +195,7 @@ app.get("/api/admin/payments", requireAuth("admin"), (req, res) => {
     res.status(400).json({ error: "yearMonth パラメータが必要です" });
     return;
   }
-  const db = getDb();
-  const payments = db
-    .prepare("SELECT * FROM payments WHERE year_month = ?")
-    .all(yearMonth);
+  const payments = queryAll("SELECT * FROM payments WHERE year_month = ?", [yearMonth]);
   res.json(payments);
 });
 
@@ -188,22 +206,26 @@ app.post("/api/admin/payments/toggle", requireAuth("admin"), (req, res) => {
     res.status(400).json({ error: "memberId, yearMonth, paid が必要です" });
     return;
   }
-  const db = getDb();
-  const member = db.prepare("SELECT id FROM members WHERE id = ?").get(memberId);
+  const member = queryOne("SELECT id FROM members WHERE id = ?", [memberId]);
   if (!member) {
     res.status(404).json({ error: "メンバーが見つかりません" });
     return;
   }
   const paidInt = paid ? 1 : 0;
-  const existing = db
-    .prepare("SELECT id FROM payments WHERE member_id = ? AND year_month = ?")
-    .get(memberId, yearMonth);
+  const existing = queryOne(
+    "SELECT id FROM payments WHERE member_id = ? AND year_month = ?",
+    [memberId, yearMonth]
+  );
   if (existing) {
-    db.prepare("UPDATE payments SET paid = ?, updated_at = CURRENT_TIMESTAMP WHERE member_id = ? AND year_month = ?")
-      .run(paidInt, memberId, yearMonth);
+    runSql(
+      "UPDATE payments SET paid = ?, updated_at = CURRENT_TIMESTAMP WHERE member_id = ? AND year_month = ?",
+      [paidInt, memberId, yearMonth]
+    );
   } else {
-    db.prepare("INSERT INTO payments (member_id, year_month, paid) VALUES (?, ?, ?)")
-      .run(memberId, yearMonth, paidInt);
+    runSql(
+      "INSERT INTO payments (member_id, year_month, paid) VALUES (?, ?, ?)",
+      [memberId, yearMonth, paidInt]
+    );
   }
   res.json({ success: true });
 });
@@ -213,15 +235,15 @@ app.post("/api/admin/payments/toggle", requireAuth("admin"), (req, res) => {
 // GET /api/member/payments
 app.get("/api/member/payments", requireAuth("member"), (req, res) => {
   const session = (req as any).session as SessionPayload;
-  const db = getDb();
-  const member = db.prepare("SELECT * FROM members WHERE id = ?").get(session.memberId) as any;
+  const member = queryOne("SELECT * FROM members WHERE id = ?", [session.memberId!]);
   if (!member) {
     res.status(404).json({ error: "メンバーが見つかりません" });
     return;
   }
-  const payments = db
-    .prepare("SELECT * FROM payments WHERE member_id = ? ORDER BY year_month DESC LIMIT 12")
-    .all(session.memberId);
+  const payments = queryAll(
+    "SELECT * FROM payments WHERE member_id = ? ORDER BY year_month DESC LIMIT 12",
+    [session.memberId!]
+  );
   res.json({ member, payments });
 });
 
@@ -235,9 +257,10 @@ app.get("*", (req, res) => {
 
 // ─── Start ────────────────────────────────────────────────────────────────────
 
-initDb();
-app.listen(PORT, () => {
-  console.log(`✅ カポエイラ月謝管理サーバー起動: http://localhost:${PORT}`);
-  console.log(`   管理者パスワード: ${ADMIN_PASSWORD}`);
-  console.log(`   メンバーパスワード: ${MEMBER_PASSWORD}`);
+initDb().then(() => {
+  app.listen(PORT, () => {
+    console.log(`✅ カポエイラ月謝管理サーバー起動: http://localhost:${PORT}`);
+    console.log(`   管理者パスワード: ${ADMIN_PASSWORD}`);
+    console.log(`   メンバーパスワード: ${MEMBER_PASSWORD}`);
+  });
 });

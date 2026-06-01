@@ -1,50 +1,68 @@
-import Database from "better-sqlite3";
+import initSqlJs, { type Database as SqlJsDatabase } from "sql.js";
 import path from "path";
 import fs from "fs";
 import { fileURLToPath } from "url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
-let db: Database.Database | null = null;
+let db: SqlJsDatabase | null = null;
+let dbPath: string = "";
 
-export function initDb(): void {
-  const dbPath = process.env.DATABASE_PATH ?? path.join(__dirname, "../../data/db.sqlite");
-  const dbDir = path.dirname(dbPath);
+export function initDb(): Promise<void> {
+  return (async () => {
+    dbPath = process.env.DATABASE_PATH ?? path.join(__dirname, "../../data/db.sqlite");
+    const dbDir = path.dirname(dbPath);
 
-  // Ensure data directory exists
-  if (!fs.existsSync(dbDir)) {
-    fs.mkdirSync(dbDir, { recursive: true });
-  }
+    if (!fs.existsSync(dbDir)) {
+      fs.mkdirSync(dbDir, { recursive: true });
+    }
 
-  db = new Database(dbPath);
-  db.pragma("journal_mode = WAL");
-  db.pragma("foreign_keys = ON");
+    const SQL = await initSqlJs();
 
-  // Create tables
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS members (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      name TEXT NOT NULL UNIQUE,
-      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-    );
+    if (fs.existsSync(dbPath)) {
+      const buffer = fs.readFileSync(dbPath);
+      db = new SQL.Database(buffer);
+    } else {
+      db = new SQL.Database();
+    }
 
-    CREATE TABLE IF NOT EXISTS payments (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      member_id INTEGER NOT NULL REFERENCES members(id),
-      year_month TEXT NOT NULL,
-      paid INTEGER NOT NULL DEFAULT 0,
-      updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-      UNIQUE(member_id, year_month)
-    );
+    db.run("PRAGMA foreign_keys = ON;");
 
-    CREATE INDEX IF NOT EXISTS idx_payments_year_month ON payments(year_month);
-    CREATE INDEX IF NOT EXISTS idx_payments_member_id ON payments(member_id);
-  `);
+    db.run(`
+      CREATE TABLE IF NOT EXISTS members (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL UNIQUE,
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+      );
+    `);
 
-  console.log(`✅ データベース初期化完了: ${dbPath}`);
+    db.run(`
+      CREATE TABLE IF NOT EXISTS payments (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        member_id INTEGER NOT NULL REFERENCES members(id),
+        year_month TEXT NOT NULL,
+        paid INTEGER NOT NULL DEFAULT 0,
+        updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE(member_id, year_month)
+      );
+    `);
+
+    db.run("CREATE INDEX IF NOT EXISTS idx_payments_year_month ON payments(year_month);");
+    db.run("CREATE INDEX IF NOT EXISTS idx_payments_member_id ON payments(member_id);");
+
+    saveDb();
+    console.log(`✅ データベース初期化完了: ${dbPath}`);
+  })();
 }
 
-export function getDb(): Database.Database {
+export function saveDb(): void {
+  if (!db) return;
+  const data = db.export();
+  const buffer = Buffer.from(data);
+  fs.writeFileSync(dbPath, buffer);
+}
+
+export function getDb(): SqlJsDatabase {
   if (!db) {
     throw new Error("Database not initialized. Call initDb() first.");
   }
